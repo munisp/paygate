@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"golang.org/x/sync/semaphore"
@@ -395,7 +396,10 @@ type trackingSlotSupplier struct {
 	issuedSlotsAtomic atomic.Int32
 	slotsMutex        sync.Mutex
 	// Values should eventually become slot info types
-	usedSlots               map[*SlotPermit]struct{}
+	usedSlots        map[*SlotPermit]struct{}
+	usedSlotsVersion uint64
+	// When a slot was last marked used or a used slot was released.
+	usedSlotsLastChanged    time.Time
 	taskSlotsAvailableGauge metrics.Gauge
 	taskSlotsUsedGauge      metrics.Gauge
 }
@@ -441,10 +445,7 @@ func (t *trackingSlotSupplier) ReserveSlot(
 		return nil, fmt.Errorf("slot supplier returned nil permit")
 	}
 	t.issuedSlotsAtomic.Add(1)
-	t.slotsMutex.Lock()
-	usedSlots := len(t.usedSlots)
-	t.slotsMutex.Unlock()
-	t.publishMetrics(usedSlots)
+	t.publishMetrics()
 	return permit, nil
 }
 
@@ -460,10 +461,7 @@ func (t *trackingSlotSupplier) TryReserveSlot(data *slotReservationData) *SlotPe
 	})
 	if permit != nil {
 		t.issuedSlotsAtomic.Add(1)
-		t.slotsMutex.Lock()
-		usedSlots := len(t.usedSlots)
-		t.slotsMutex.Unlock()
-		t.publishMetrics(usedSlots)
+		t.publishMetrics()
 	}
 	return permit
 }
@@ -474,14 +472,15 @@ func (t *trackingSlotSupplier) MarkSlotUsed(permit *SlotPermit) {
 	}
 	t.slotsMutex.Lock()
 	t.usedSlots[permit] = struct{}{}
-	usedSlots := len(t.usedSlots)
+	t.usedSlotsVersion++
+	t.usedSlotsLastChanged = time.Now()
 	t.slotsMutex.Unlock()
+	t.publishMetrics()
 	t.inner.MarkSlotUsed(&slotMarkUsedContextImpl{
 		permit:  permit,
 		logger:  t.logger,
 		metrics: t.metrics,
 	})
-	t.publishMetrics(usedSlots)
 }
 
 func (t *trackingSlotSupplier) ReleaseSlot(permit *SlotPermit, reason SlotReleaseReason) {
@@ -489,9 +488,14 @@ func (t *trackingSlotSupplier) ReleaseSlot(permit *SlotPermit, reason SlotReleas
 		panic("Cannot release with nil permit")
 	}
 	t.slotsMutex.Lock()
-	delete(t.usedSlots, permit)
-	usedSlots := len(t.usedSlots)
+	// Slots released without being used, such as after empty polls, don't change the usage.
+	if _, used := t.usedSlots[permit]; used {
+		delete(t.usedSlots, permit)
+		t.usedSlotsLastChanged = time.Now()
+	}
+	t.usedSlotsVersion++
 	t.slotsMutex.Unlock()
+	t.publishMetrics()
 	t.inner.ReleaseSlot(&slotReleaseContextImpl{
 		permit:  permit,
 		reason:  reason,
@@ -502,15 +506,36 @@ func (t *trackingSlotSupplier) ReleaseSlot(permit *SlotPermit, reason SlotReleas
 	if permit.extraReleaseCallback != nil {
 		permit.extraReleaseCallback()
 	}
-
-	t.publishMetrics(usedSlots)
 }
 
-func (t *trackingSlotSupplier) publishMetrics(usedSlots int) {
-	if t.inner.MaxSlots() != 0 {
-		t.taskSlotsAvailableGauge.Update(float64(t.inner.MaxSlots() - usedSlots))
+func (t *trackingSlotSupplier) publishMetrics() {
+	for {
+		t.slotsMutex.Lock()
+		usedSlots := len(t.usedSlots)
+		version := t.usedSlotsVersion
+		t.slotsMutex.Unlock()
+
+		if maxSlots := t.inner.MaxSlots(); maxSlots != 0 {
+			t.taskSlotsAvailableGauge.Update(float64(maxSlots - usedSlots))
+		}
+		t.taskSlotsUsedGauge.Update(float64(usedSlots))
+
+		t.slotsMutex.Lock()
+		upToDate := version == t.usedSlotsVersion
+		t.slotsMutex.Unlock()
+		if upToDate {
+			return
+		}
 	}
-	t.taskSlotsUsedGauge.Update(float64(usedSlots))
+}
+
+func (t *trackingSlotSupplier) usage() SlotKindUsage {
+	t.slotsMutex.Lock()
+	defer t.slotsMutex.Unlock()
+	return SlotKindUsage{
+		UsedSlots:            len(t.usedSlots),
+		UsedSlotsLastChanged: t.usedSlotsLastChanged,
+	}
 }
 
 func (t *trackingSlotSupplier) GetSlotSupplierKind() string {
